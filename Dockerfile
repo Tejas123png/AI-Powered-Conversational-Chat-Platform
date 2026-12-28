@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1
 
 # --- Stage 1: Install production dependencies (compiles native bcrypt) ---
-FROM node:22-alpine AS deps
+FROM node:24-alpine AS deps
 WORKDIR /app
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 # --- Stage 2: Minimal non-root production runtime ---
-FROM node:22-alpine AS runner
+FROM node:24-alpine AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production

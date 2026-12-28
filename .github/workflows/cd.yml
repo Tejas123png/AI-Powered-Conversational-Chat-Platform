@@ -73,7 +73,7 @@ jobs:
       frontend_image: ${{ needs.determine-target.outputs.image_prefix }}-frontend:sha-${{ needs.determine-target.outputs.short_sha }}
     steps:
       - name: Checkout verified commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ needs.determine-target.outputs.sha }}
 
