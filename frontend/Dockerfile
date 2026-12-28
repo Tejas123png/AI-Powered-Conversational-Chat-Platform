@@ -21,6 +21,10 @@ RUN npm run build
 # --- Stage 2: Non-root Nginx static server + API reverse proxy ---
 FROM nginxinc/nginx-unprivileged:1.27-alpine AS runner
 
+USER root
+RUN apk upgrade --no-cache
+USER nginx
+
 COPY --chown=nginx:nginx nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder --chown=nginx:nginx /app/dist /usr/share/nginx/html
 
