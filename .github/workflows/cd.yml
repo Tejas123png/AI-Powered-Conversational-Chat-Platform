@@ -1,0 +1,224 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  determine-target:
+    name: Resolve Deployment Target
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (
+        github.event.workflow_run.head_branch == 'main' ||
+        github.event.workflow_run.head_branch == 'development' ||
+        startsWith(github.event.workflow_run.head_branch, 'v')
+      )
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      ref_name: ${{ steps.meta.outputs.ref_name }}
+      environment: ${{ steps.meta.outputs.environment }}
+      image_prefix: ${{ steps.meta.outputs.image_prefix }}
+    steps:
+      - name: Compute metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          SHA="$RUN_SHA"
+          REF_NAME="$RUN_BRANCH"
+          SHORT_SHA="${SHA:0:7}"
+          LOWER_REPO="$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+
+          if [ "$REF_NAME" = "development" ]; then
+            ENV_NAME="development"
+          else
+            ENV_NAME="production"
+          fi
+
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "ref_name=$REF_NAME" >> "$GITHUB_OUTPUT"
+          echo "environment=$ENV_NAME" >> "$GITHUB_OUTPUT"
+          echo "image_prefix=${REGISTRY}/${LOWER_REPO}" >> "$GITHUB_OUTPUT"
+
+  publish-images:
+    name: Build & Push Images to GHCR
+    needs: determine-target
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      backend_image: ${{ needs.determine-target.outputs.image_prefix }}-backend:sha-${{ needs.determine-target.outputs.short_sha }}
+      frontend_image: ${{ needs.determine-target.outputs.image_prefix }}-frontend:sha-${{ needs.determine-target.outputs.short_sha }}
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.determine-target.outputs.sha }}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract Docker metadata (backend)
+        id: backend-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.determine-target.outputs.image_prefix }}-backend
+          tags: |
+            type=raw,value=sha-${{ needs.determine-target.outputs.short_sha }}
+            type=raw,value=${{ needs.determine-target.outputs.ref_name }}
+            type=semver,pattern={{version}},enable=${{ startsWith(needs.determine-target.outputs.ref_name, 'v') }}
+            type=raw,value=latest,enable=${{ needs.determine-target.outputs.ref_name == 'main' }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: ${{ steps.backend-meta.outputs.tags }}
+          labels: ${{ steps.backend-meta.outputs.labels }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Extract Docker metadata (frontend)
+        id: frontend-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.determine-target.outputs.image_prefix }}-frontend
+          tags: |
+            type=raw,value=sha-${{ needs.determine-target.outputs.short_sha }}
+            type=raw,value=${{ needs.determine-target.outputs.ref_name }}
+            type=semver,pattern={{version}},enable=${{ startsWith(needs.determine-target.outputs.ref_name, 'v') }}
+            type=raw,value=latest,enable=${{ needs.determine-target.outputs.ref_name == 'main' }}
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: frontend/Dockerfile
+          push: true
+          build-args: |
+            VITE_API_BASE_URL=${{ vars.VITE_API_BASE_URL }}
+          tags: ${{ steps.frontend-meta.outputs.tags }}
+          labels: ${{ steps.frontend-meta.outputs.labels }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+  deploy-development:
+    name: Deploy to Development
+    needs: [determine-target, publish-images]
+    if: needs.determine-target.outputs.environment == 'development'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: development
+    steps:
+      - name: Trigger deployment hook (if configured)
+        env:
+          DEPLOY_HOOK_URL: ${{ secrets.BACKEND_DEPLOY_HOOK_URL }}
+          FRONTEND_HOOK_URL: ${{ secrets.FRONTEND_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$DEPLOY_HOOK_URL" ] && [ -z "$FRONTEND_HOOK_URL" ]; then
+            echo "::notice::No deployment hook secrets configured for development. Images were published to GHCR."
+            exit 0
+          fi
+          if [ -n "$DEPLOY_HOOK_URL" ]; then
+            curl --fail --silent --show-error -X POST "$DEPLOY_HOOK_URL"
+            echo "Backend development deploy hook triggered."
+          fi
+          if [ -n "$FRONTEND_HOOK_URL" ]; then
+            curl --fail --silent --show-error -X POST "$FRONTEND_HOOK_URL"
+            echo "Frontend development deploy hook triggered."
+          fi
+
+      - name: Verify deployment health
+        env:
+          HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+        run: |
+          if [ -z "$HEALTHCHECK_URL" ]; then
+            echo "::notice::HEALTHCHECK_URL variable not set for development; skipping post-deploy probe."
+            exit 0
+          fi
+          for i in $(seq 1 12); do
+            if curl --fail --silent --show-error "$HEALTHCHECK_URL" | grep -q '"status":"ok"'; then
+              echo "Health check passed on attempt $i."
+              exit 0
+            fi
+            echo "Waiting for service readiness (attempt $i/12)..."
+            sleep 10
+          done
+          echo "::error::Deployment health check failed for $HEALTHCHECK_URL"
+          exit 1
+
+  deploy-production:
+    name: Deploy to Production
+    needs: [determine-target, publish-images]
+    if: needs.determine-target.outputs.environment == 'production'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Trigger deployment hook (if configured)
+        env:
+          DEPLOY_HOOK_URL: ${{ secrets.BACKEND_DEPLOY_HOOK_URL }}
+          FRONTEND_HOOK_URL: ${{ secrets.FRONTEND_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$DEPLOY_HOOK_URL" ] && [ -z "$FRONTEND_HOOK_URL" ]; then
+            echo "::notice::No deployment hook secrets configured for production. Images were published to GHCR."
+            exit 0
+          fi
+          if [ -n "$DEPLOY_HOOK_URL" ]; then
+            curl --fail --silent --show-error -X POST "$DEPLOY_HOOK_URL"
+            echo "Backend production deploy hook triggered."
+          fi
+          if [ -n "$FRONTEND_HOOK_URL" ]; then
+            curl --fail --silent --show-error -X POST "$FRONTEND_HOOK_URL"
+            echo "Frontend production deploy hook triggered."
+          fi
+
+      - name: Verify deployment health
+        env:
+          HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+        run: |
+          if [ -z "$HEALTHCHECK_URL" ]; then
+            echo "::notice::HEALTHCHECK_URL variable not set for production; skipping post-deploy probe."
+            exit 0
+          fi
+          for i in $(seq 1 12); do
+            if curl --fail --silent --show-error "$HEALTHCHECK_URL" | grep -q '"status":"ok"'; then
+              echo "Health check passed on attempt $i."
+              exit 0
+            fi
+            echo "Waiting for service readiness (attempt $i/12)..."
+            sleep 10
+          done
+          echo "::error::Deployment health check failed for $HEALTHCHECK_URL"
+          exit 1

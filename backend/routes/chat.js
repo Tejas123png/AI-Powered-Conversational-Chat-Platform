@@ -1,6 +1,6 @@
 import express from "express";
 import Thread from "../models/thread.js";
-import getAIresponse from "../utils/OpenAIresponse.js";
+import getAIresponse, { AIProviderError } from "../utils/OpenAIresponse.js";
 import authMiddleware from "../middleware/authMiddleware.js";
 import { v4 as uuidv4 } from "uuid";
 
@@ -87,9 +87,15 @@ router.patch("/thread/:id/title", async (req, res) => {
 // POST /api/chat - Send a message to a thread (authorized)
 router.post("/chat", async (req, res) => {
   const { thread_id, message } = req.body || {};
-  if (!thread_id || !message) {
+  if (
+    !thread_id ||
+    typeof thread_id !== "string" ||
+    typeof message !== "string" ||
+    !message.trim()
+  ) {
     return res.status(400).json({ error: "thread_id and message are required" });
   }
+  const trimmedMessage = message.trim();
   try {
     let thread = await Thread.findOne({ thread_id, userId: req.user._id });
 
@@ -98,21 +104,28 @@ router.post("/chat", async (req, res) => {
       thread = new Thread({
         userId: req.user._id,
         thread_id,
-        title: message.slice(0, 60),
+        title: trimmedMessage.slice(0, 60),
         messages: [],
       });
     }
 
+    // Snapshot prior history before appending the current user message
+    const history = thread.messages.slice(-20).map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+
     // Push user message
-    thread.messages.push({ role: "user", content: message });
+    thread.messages.push({ role: "user", content: trimmedMessage });
 
     // If this is first message, set title from it
     if (thread.messages.length === 1) {
-      thread.title = message.slice(0, 60);
+      thread.title = trimmedMessage.slice(0, 60);
     }
 
-    // Get AI response
-    const assistantResponse = await getAIresponse(message);
+    // Get AI response (allows app-level injection for mocked integration tests)
+    const generateAI = req.app?.locals?.getAIresponse || getAIresponse;
+    const assistantResponse = await generateAI(trimmedMessage, { history });
 
     // Push assistant message
     thread.messages.push({ role: "assistant", content: assistantResponse });
@@ -130,7 +143,10 @@ router.post("/chat", async (req, res) => {
       thread,
     });
   } catch (err) {
-    console.error("Chat route error:", err);
+    console.error("Chat route error:", err instanceof AIProviderError ? err.code : err.message);
+    if (err instanceof AIProviderError) {
+      return res.status(err.status).json({ error: err.message });
+    }
     res.status(500).json({ error: "Failed to process chat" });
   }
 });

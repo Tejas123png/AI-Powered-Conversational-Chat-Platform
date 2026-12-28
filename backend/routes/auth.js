@@ -22,7 +22,10 @@ const generateTokenAndSetCookie = (req, res, userId) => {
   const origin = req.headers.origin || "";
   // Cross-domain if CLIENT_URL is set, or if Origin header indicates a remote domain
   const isCrossDomain =
-    isProd && (Boolean(process.env.CLIENT_URL) || origin.includes("vercel.app") || origin.startsWith("https://"));
+    isProd &&
+    (Boolean(process.env.CLIENT_URL) ||
+      origin.includes("vercel.app") ||
+      origin.startsWith("https://"));
 
   res.cookie("token", token, {
     ...getCookieOptions(isCrossDomain, isProd),
@@ -45,7 +48,7 @@ router.post("/register", async (req, res) => {
     }
 
     const user = await User.create({ name, email, password });
-    
+
     generateTokenAndSetCookie(req, res, user._id);
 
     res.status(201).json({
@@ -91,7 +94,10 @@ router.post("/logout", (req, res) => {
   const isProd = process.env.NODE_ENV === "production";
   const origin = req.headers.origin || "";
   const isCrossDomain =
-    isProd && (Boolean(process.env.CLIENT_URL) || origin.includes("vercel.app") || origin.startsWith("https://"));
+    isProd &&
+    (Boolean(process.env.CLIENT_URL) ||
+      origin.includes("vercel.app") ||
+      origin.startsWith("https://"));
 
   res.cookie("token", "", {
     ...getCookieOptions(isCrossDomain, isProd),
@@ -109,7 +115,7 @@ router.get("/me", authMiddleware, async (req, res) => {
       name: req.user.name,
       email: req.user.email,
     });
-  } catch (err) {
+  } catch (_err) {
     res.status(500).json({ error: "Server error" });
   }
 });

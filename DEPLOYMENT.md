@@ -4,6 +4,8 @@ This repository is set up with a decoupled architecture:
 - **Backend (Node.js/Express)** deployed on **Railway** (or Render)
 - **Frontend (React/Vite)** deployed on **Vercel** (or Netlify)
 
+For automated CI/CD workflows, Docker Compose, GHCR image publishing, AI validation, and troubleshooting, see [docs/CICD.md](docs/CICD.md).
+
 ---
 
 ## 1. Deploying the Backend to Railway
